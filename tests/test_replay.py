@@ -258,3 +258,27 @@ def test_config_rejects_overflowed_total_capacity(tmp_path):
     path.write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="total_kwp"):
         replay.ReplayConfig.load(path)
+
+
+def test_replay_does_not_remove_silence_using_a_future_catchup():
+    weather, buckets, config = synthetic_inputs()
+    now = END - timedelta(hours=18)
+    position = next(i for i, b in enumerate(buckets) if b.start_ms == now.timestamp() * 1000)
+    buckets[position - 1] = replace(buckets[position - 1], kwh=0.0)
+    before = replay.run_replay(weather, buckets, config, END - timedelta(days=1), END)
+    buckets[position] = replace(buckets[position], kwh=100.0)
+    after = replay.run_replay(weather, list(reversed(buckets)), config, END - timedelta(days=1), END)
+    assert before["origins"] == after["origins"]
+    assert before["origins"][0]["latest_training_end_ms"] == now.timestamp() * 1000
+    buckets[position - 2] = replace(buckets[position - 2], kwh=0.0)
+    buckets[position - 1] = replace(buckets[position - 1], kwh=100.0)
+    known = replay.run_replay(weather, buckets, config, END - timedelta(days=1), END)
+    assert known["origins"][0]["training_hours"] == before["origins"][0]["training_hours"] - 2
+
+
+def test_replay_requires_real_ghi_for_the_new_learner():
+    weather, _, _ = synthetic_inputs()
+    hour = int(weather.times[0].timestamp() * 1000)
+    assert hour in replay.usable_weather_hours(weather)
+    weather.shortwave[1] = None
+    assert hour not in replay.usable_weather_hours(weather)

@@ -1,13 +1,12 @@
-> **togo42 fork — candidate 2026.10.0rc2.** This fork of
-> [ReikanYsora/Helios-Forecast](https://github.com/ReikanYsora/Helios-Forecast)
-> prepares independent versioned packages and separate upstream contributions.
-> RC2 repairs grid-source compatibility, final hardware limits, weather-history
-> reuse and offline replay. It grants no winter, calibrated P10 or recovery
-> acceptance. Use a fixed fork prerelease after its gates; do not install
-> the mirrored main/development branch. HACS identifies the fork separately;
-> it retains the same integration domain and cannot coexist as a second copy.
-> [Candidate notes](docs/rc2_release_2026-10-20.md) ·
-> [Qualitätsanalyse und Arbeitsplan](docs/analyse_und_arbeitsplan_2026-10-20.md) ·
+> **togo42 fork · 2026.12.0rc1**
+> This candidate integrates the solar model, learning and four-model irradiance
+> from [Helios Forecast](https://github.com/ReikanYsora/Helios-Forecast/tree/1f7c9ca0e3ca74e215e12a352dedf7c8a4b32d5b).
+> It retains the fork's hardware limits, optional strict learning, shared weather
+> history and opt-in provenance. The first update requests fresh weather history
+> for the new model. Existing settings and identifiers remain in place.
+> Install the fixed prerelease from this fork via HACS. Only one integration
+> may own the `helios_forecast` domain. Leave the mirror branch uninstalled.
+> [Release notes and verification](docs/release_2026_12_0rc1.md) ·
 > [Build, contribution, migration and rollback](docs/fork_workflow.md).
 >
 > The upstream README and attribution below are retained as upstream documentation;

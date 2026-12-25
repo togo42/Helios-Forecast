@@ -5,6 +5,17 @@ date-based versioning scheme (`YEAR.MONTH.PATCH`).
 
 ---
 
+## 2026.12.0rc1 — togo42 fork candidate
+
+- Adapt [ReikanYsora's 2026.12.0 model](https://github.com/ReikanYsora/Helios-Forecast/tree/1f7c9ca0e3ca74e215e12a352dedf7c8a4b32d5b)
+  for solar position, low sun, panel snow cover, residual learning and analogs.
+- Average paired global and diffuse irradiance from ECMWF, ICON, GEM and UKMO
+  where available. Keep the two-request budget per successful refresh and
+  rebuild settled weather in a separate store.
+- Filter meter catch-ups and incomplete hours before fitting either learner.
+  Preserve strict constraint checks, final hardware limits and provenance.
+- See [upgrade notes](docs/release_2026_12_0rc1.md) for limitations and rollback.
+
 ## 2026.10.0rc2 — togo42 fork candidate
 
 - Read both unified and legacy Energy-dashboard grid meters, deduplicated with

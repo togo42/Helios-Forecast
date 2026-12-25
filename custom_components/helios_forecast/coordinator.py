@@ -13,7 +13,7 @@ import asyncio
 import math
 import logging
 from dataclasses import dataclass, field as dataclass_field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Dict, List, Optional, Set
 
@@ -61,6 +61,7 @@ from .archive import metadata as archive_metadata
 from .analog import build_library, enrich_archive_points, enrich_points
 from .curtailment import (
     flag_curtailed,
+    learning_hours,
     on_intervals_from_states,
     constraint_intervals_from_states,
     select_learning_buckets,
@@ -92,6 +93,7 @@ from .solar.residual import (
     SkyResidualInput,
     build_sky_residual_map,
 )
+from .solar.snow import snowy_hours
 from .summary import ForecastSummary, summarize
 
 # The interface has no entity to borrow a name from for these series, so the metadata carries one.
@@ -153,7 +155,7 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
         # end of a refresh and once at setup (so the first backfill lands immediately).
         self.weather_series: Optional[WeatherSeries] = None
         self._weather_history = WeatherHistory(history_days=LEARN_DAYS, forecast_days=FORECAST_DAYS + 1)
-        self._weather_store: Store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.weather_history")
+        self._weather_store: Store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.weather_history_v2")
         self._weather_history_loaded = False
         # Predicted-production statistic rows from the most recent refresh, keyed by series key.
         # Written to HA statistics by write_forecast_statistics, both at the end of a refresh and
@@ -183,6 +185,8 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
         # Production history (recorder change buckets) from the most recent refresh, kept so the
         # reliability index can reuse it without a second recorder fetch.
         self._production_buckets: List[ProductionBucket] = []
+        # Meter diagnostics must see catch-ups and other rejected readings as well.
+        self._production_as_read: List[ProductionBucket] = []
         # Persisted today-trend reference (frozen daily snapshot of the predicted total). Survives
         # restarts so the morning anchor is not lost when HA restarts mid-day.
         self._trend_store: Store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.trend")
@@ -321,7 +325,7 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
         production_entity = learning_from_config(data)
         if production_entity and self._production_history_read:
             problems += check_production_history(
-                self._production_buckets, production_entity, lat, lon, layout.total_kwp, now, LEARN_DAYS
+                self._production_as_read, production_entity, lat, lon, layout.total_kwp, now, LEARN_DAYS
             )
 
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -412,7 +416,7 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
                 weather=weather,
                 config={"settings": data, "latitude": lat, "longitude": lon, "layout": layout, "inverter_max_w": cap},
                 buckets=self._production_buckets,
-                requested_start=now - timedelta(days=LEARN_DAYS),
+                requested_start=now.astimezone(timezone.utc) - timedelta(days=LEARN_DAYS),
                 requested_end=now,
                 history_read=self._production_history_read,
                 stale=reused_after_failure,
@@ -773,6 +777,7 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
     async def _build_residual_map(self, data, lat, lon, layout, cap, weather, now):
         """Learn the actual/model residual from the recorder's production history."""
         self._production_buckets = []
+        self._production_as_read = []
         self._learning_quality = {
             "status": "unknown",
             "strict": bool(self._config().get(CONF_STRICT_LEARNING_QUALITY, False)),
@@ -783,17 +788,14 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
         if not production_entity:
             return None
 
-        learn_start = now - timedelta(days=LEARN_DAYS)
+        learn_start = now.astimezone(timezone.utc) - timedelta(days=LEARN_DAYS)
         try:
             production = await self._fetch_change_buckets(production_entity, learn_start, now)
         except Exception as err:  # noqa: BLE001 - learning is best-effort, forecast still renders
             _LOGGER.warning("Helios learning history fetch failed, forecast stays uncorrected: %s", err)
             return None
         self._production_history_read = True
-
-        # Mark the hours the inverter was held back before anything learns from them (curtailment.py).
-        production = await self._flag_curtailed(data, production, learn_start, now)
-        self._production_buckets = production
+        self._production_as_read = production
         if not production:
             _LOGGER.warning(
                 "Production history for %s is empty: the entity has no long-term sum statistics "
@@ -801,6 +803,29 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
                 "the reliability index stays capped until then",
                 production_entity,
             )
+            return None
+
+        eligible = await self.hass.async_add_executor_job(
+            learning_hours,
+            production,
+            weather,
+            layout.total_kwp,
+            learn_start.timestamp() * 1000,
+            now.timestamp() * 1000,
+        )
+        # Preserve signal coverage counts for every meter reading. Both learners and
+        # the provenance digest receive the same ordered, deduplicated intersection.
+        flagged = await self._flag_curtailed(data, production, learn_start, now)
+        # A new meter catch-up can invalidate earlier zeroes during a weather outage.
+        # The weather cutoff applies only after checking that complete meter history.
+        through = (weather.received_at or self._weather_fetched_at or now).timestamp() * 1000
+        by_start = {
+            b.start_ms: b
+            for b in flagged
+            if b.start_ms in eligible and b.end_ms - b.start_ms == 3_600_000 and b.end_ms <= through
+        }
+        self._production_buckets = [by_start[t] for t in sorted(by_start)]
+        if not self._production_buckets:
             return None
 
         # The map build is pure CPU (walking the production buckets against the sky grid); run it in the
@@ -811,7 +836,7 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
                 lat=lat,
                 lon=lon,
                 layout=layout,
-                production=production,
+                production=self._production_buckets,
                 inverter_max_w=cap,
                 cloud_times=[t.timestamp() * 1000.0 for t in weather.times],
                 cloud=weather.cloud,
@@ -821,6 +846,7 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
                 temp=weather.temp,
                 wind=weather.wind,
                 snow=weather.snow,
+                snowy=await self.hass.async_add_executor_job(snowy_hours, weather, layout),
                 now_ms=now.timestamp() * 1000.0,
             ),
         )

@@ -878,3 +878,52 @@ async def test_strict_clean_selection_is_shared_by_residual_and_analog(hass, mon
     assert residual_inputs == [[buckets[0]]]
     assert analog_inputs == residual_inputs
     assert coordinator.data.provenance["learning"]["input_count"] == 1
+
+
+async def test_history_join_preserves_diagnostics_and_shares_cutoff_with_learning(hass, monkeypatch):
+    from custom_components.helios_forecast.solar.residual import ProductionBucket
+    from custom_components.helios_forecast.provenance import digest
+
+    now = dt_util.utcnow()
+    start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=9)
+    first = start.timestamp() * 1000
+    hour = 3_600_000
+    buckets = [
+        ProductionBucket(first + i * hour, first + (i + 1) * hour, value)
+        for i, value in enumerate([1.0, 0.0, 0.0, 30.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    ]
+    # Deliberately shuffled and duplicated meter readings, with an impossible
+    # catch-up after two silent hours. Only the original check-up sees everything.
+    raw = [buckets[6], *reversed(buckets)]
+    weather = replace(make_weather_series(now, past_days=1), received_at=start + timedelta(hours=8))
+    weather.shortwave[weather.times.index(start + timedelta(hours=5))] = None
+    entry = _entry(hass, {"production_entity": "sensor.pv", "arrays": [{"kwp": 5, "tilt": 45, "azimuth": 180}]})
+    coordinator = HeliosForecastCoordinator(hass, entry)
+    monkeypatch.setattr(coordinator, "_fetch_change_buckets", AsyncMock(return_value=raw))
+    monkeypatch.setattr(coordinator_mod, "fetch_weather", AsyncMock(return_value=weather))
+    monkeypatch.setattr(coordinator_mod, "async_add_external_statistics", lambda *args: None)
+    observed = {}
+
+    def residual(data):
+        observed["residual"] = data.production
+        observed["snow"] = data.snowy
+        return None
+
+    def analog(production, *args):
+        observed["analog"] = production
+        return []
+
+    monkeypatch.setattr(coordinator_mod, "build_sky_residual_map", residual)
+    monkeypatch.setattr(coordinator_mod, "build_library", analog)
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success
+    assert coordinator._production_as_read == raw
+    expected = [buckets[0], buckets[6], buckets[7]]
+    assert observed["residual"] is observed["analog"]
+    assert observed["residual"] == expected
+    assert observed["snow"] == [False] * len(coordinator.weather_series.times)
+    learning = coordinator.data.provenance["learning"]
+    assert learning["input_sha256"] == digest(expected)
+    assert learning["input_count"] == 3
+    assert learning["quality_counts"]["unknown"] == len(raw)

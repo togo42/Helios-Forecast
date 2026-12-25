@@ -1,7 +1,6 @@
 """Parity test for the solar position port.
 
-Checks custom_components/helios_forecast/solar/geometry.sun_position against
-golden values emitted by the card's own getSunPosition (see
+Checks solar.geometry.sun_position against the USNO formula in JavaScript (see
 tests/fixtures/_gen_sun_position.mjs). Same formula on both sides, so the match
 must be to floating-point precision, not just "close". Runnable directly with
 ``python3 tests/test_geometry.py`` or under pytest.
@@ -13,6 +12,7 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
@@ -21,10 +21,7 @@ from custom_components.helios_forecast.solar.geometry import sun_position  # noq
 
 _FIXTURES = json.loads((_REPO_ROOT / "tests" / "fixtures" / "sun_position.json").read_text())
 
-# Same IEEE-754 doubles and libm on both sides, so the only slack is last-bit
-# rounding in sin/cos/asin/acos. 1e-6 deg is ~0.0036 arc-seconds, four orders
-# below the model's own 0.3 deg accuracy: anything looser would hide a real port
-# bug, anything tighter would chase libm noise.
+# Allow last-bit rounding differences between the two JavaScript and Python implementations.
 _TOL_DEG = 1e-6
 
 
@@ -44,7 +41,7 @@ def _max_errors() -> tuple[float, float, dict]:
     return max_alt, max_az, worst
 
 
-def test_parity_against_typescript() -> None:
+def test_parity_against_javascript() -> None:
     assert _FIXTURES, "no fixtures loaded"
     max_alt, max_az, worst = _max_errors()
     assert max_alt < _TOL_DEG, f"altitude drift {max_alt} deg exceeds {_TOL_DEG}: {worst}"
@@ -79,8 +76,16 @@ def test_naive_datetime_treated_as_utc() -> None:
     assert sun_position(naive, 48.8566, 2.3522) == sun_position(aware, 48.8566, 2.3522)
 
 
+def test_repeated_hour_uses_two_distinct_solar_positions() -> None:
+    first = datetime(2026, 10, 25, 2, 30, tzinfo=ZoneInfo("Europe/Berlin"))
+    second = first.replace(fold=1)
+    positions = [sun_position(t, 51.0, 7.0) for t in (first, second)]
+    assert positions[0] != positions[1]
+    assert positions == [sun_position(t.astimezone(timezone.utc), 51.0, 7.0) for t in (first, second)]
+
+
 if __name__ == "__main__":
-    test_parity_against_typescript()
+    test_parity_against_javascript()
     test_bounds()
     test_pole_latitude_does_not_raise()
     test_naive_datetime_treated_as_utc()

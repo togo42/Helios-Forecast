@@ -368,7 +368,7 @@ def exercise(source, work):
         selected=target,
     )
     argv = json.loads((work / "calls.jsonl").read_text().splitlines()[0])
-    assert argv[argv.index("--model") + 1] == "Gemini 3.8 Flash (High)", argv
+    assert argv[argv.index("--model") + 1] == "gemini-4-hydrogen-high", argv
     turns = [json.loads(line) for line in (work / "turns.jsonl").read_text().splitlines()]
     assert sum(t.startswith("Speichere diesen Kontext-Chunk ") for t in turns) > 2
     assert any(not t.startswith("Speichere diesen Kontext-Chunk ") for t in turns)

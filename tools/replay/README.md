@@ -96,6 +96,16 @@ than silently extended or filled with sunny defaults. Zero cloud, zero irradianc
 production above the model's panel-size guard is excluded from learning and scoring.
 The forecast advances in elapsed time, retaining both UTC offsets on clock changes.
 
+## December model inputs
+
+The hourly join uses the same completed-hour and contiguous meter catch-up
+checks as the coordinator. Both ends need cloud and global horizontal
+irradiance. The offline runner keeps its minimum of 240 usable hours.
+A local weather file may also supply `snowfall` in cm per hour ending at
+the timestamp. The seven standard recorder fields omit snowfall. They
+cannot reproduce a full panel snow history or the individual weather model
+inputs. Older stored irradiance values retain their original model mix.
+
 ## Interpretation
 
 The default compares physical output, residual-only output and the current integration

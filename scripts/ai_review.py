@@ -11,7 +11,7 @@ import shutil
 import sys
 import uuid
 
-MODEL = "Gemini 3.8 Flash (High)"
+MODEL = "Gemini 4 Hydrogen (High)"
 REQUIRED = (
     "AGENTS.md",
     "docs/ai_review_context.md",
@@ -66,9 +66,33 @@ def snapshot(repo, ref, mode, target=None):
     tracked = git(repo, "ls-tree", "-rz", "--name-only", target, binary=True).split(b"\0")
     selected = paths | set(REQUIRED)
     if mode == "full":
+        # The offline runners use shared loaders even if the delivery only
+        # adds a new caller. Include versioned code, never local exports.
+        selected |= {p.decode() for p in tracked if p.startswith(b"tools/replay/") and p.endswith(b".py")}
         selected |= {
             p.decode() for p in tracked if p.startswith(b"custom_components/") and p.endswith((b".py", b".json"))
         }
+
+    # Both reviewers need the actual transport, gate, install path and CI
+    # permissions even when just one helper changed. For --target, retain
+    # the target files and additionally show the current trusted policy.
+    def governance(files):
+        return {
+            p.decode()
+            for p in files
+            if p.startswith(b".github/workflows/")
+            or p
+            in {
+                b".githooks/pre-push",
+                b"scripts/ai_review.py",
+                b"scripts/ai_review.sh",
+                b"scripts/ai_review_provider.sh",
+                b"scripts/ai_review_transport.sh",
+                b"scripts/install_review_hook.sh",
+            }
+        }
+
+    selected |= governance(tracked)
     contents = {}
     sections = []
     for path in sorted(selected):
@@ -87,6 +111,16 @@ def snapshot(repo, ref, mode, target=None):
         text = blob.decode("utf-8")
         contents[path] = digest(blob)
         sections.append(f"\n===== COMPLETE FILE {path} =====\n{text}\n")
+    if policy != target:
+        policy_files = git(repo, "ls-tree", "-rz", "--name-only", policy, binary=True).split(b"\0")
+        for path in sorted(governance(policy_files)):
+            if not git(repo, "ls-tree", policy, "--", path).startswith(("100644 blob ", "100755 blob ")):
+                raise ValueError(f"Unsafe policy context: {path}")
+            blob = git(repo, "show", f"{policy}:{path}", binary=True)
+            if b"\0" in blob:
+                raise ValueError(f"Binary policy context: {path}")
+            if contents.get(path) != digest(blob):
+                sections.append(f"\n===== CURRENT POLICY {path} AT {policy} =====\n{blob.decode('utf-8')}\n")
     diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", base, target, binary=True)
     data = {
         "schema": 1,

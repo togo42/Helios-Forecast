@@ -8,7 +8,12 @@ marginal values; no daily quantile is introduced.
 Original successful HTTP JSON receipt times and canonical payload hashes are
 retained across cache copies and last-good fallback. Provider issue time remains
 null because it is not supplied. Parsed complete weather input has a separate
-hash, including ensemble spread. Completion is captured after the refresh has
+hash, including cloud spread and, from 2026.12.0rc1, hourly snowfall.
+New HTTP receipts include a `role` of `regional` or `light`. The current pair's
+earlier receipt bounds weather freshness. Retained rows keep their own two
+receipts and UTC `used_hours`. The four models are requested together and
+some may lack individual hours. A receipt does not assert four valid values
+at every timestamp. Completion is captured after the refresh has
 computed its outputs. Configuration includes resolved location/layout/cap. Model
 binding hashes the actually installed Python source files and manifest version;
 it is not a feature-generation or training-process attestation. Learning hashes

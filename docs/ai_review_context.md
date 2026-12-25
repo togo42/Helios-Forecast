@@ -24,6 +24,16 @@ Review must not claim empirical HA acceptance from pure tests, hashes or CI.
 Report concrete file-specific findings and conditions using the exact final JSON
 schema in the prompt. An uncertain or conditional review blocks delivery.
 
+The December model release has a separate scope in
+`docs/release_2026_12_0rc1.md`. Its complete delivery base is
+`f863cab465ebaa5c29043e47f1b8fcf401466d9d`. Review the selected runtime port,
+offline caller, tests, contracts and current pinned review tooling. The
+October packaging-only context in `docs/fork_release_review_context.md` and
+the ranges below describe historical deliveries. The binding output schema
+for this delivery comes from the current review helper.
+
+## October deliveries
+
 RC2 has three explicitly scoped committed delivery targets described in
 docs/rc2_scope_2026-10-20.md, docs/rc2_release_2026-10-20.md and
 docs/rc2_upstream_2026-10-20.md. The fork RC2 delivery base is published

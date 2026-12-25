@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
@@ -25,6 +26,7 @@ from custom_components.helios_forecast.reliability import (  # noqa: E402
     _day_predictability,
     _horizon_decay,
     compute_reliability,
+    daily_actual_kwh,
     data_maturity,
     recent_skill,
     today_predictability,
@@ -36,6 +38,7 @@ UTC = timezone.utc
 class _Bucket:
     def __init__(self, start_ms, kwh):
         self.start_ms = start_ms
+        self.end_ms = start_ms + 3_600_000
         self.kwh = kwh
 
 
@@ -55,9 +58,25 @@ def _predicted(days, kwh) -> dict:
     return {datetime(2026, 6, d, tzinfo=UTC).date(): kwh for d in days}
 
 
+def _complete_days(days, kwh=10.0):
+    return [_Bucket(_day_ms(day) + (h - 12) * 3_600_000, kwh if h == 12 else 0.0) for day in days for h in range(24)]
+
+
+def test_skill_rejects_missing_or_duplicated_interval_including_clock_changes():
+    berlin = ZoneInfo("Europe/Berlin")
+    for month, day, hours in [(3, 29, 23), (10, 25, 25)]:
+        start = datetime(2026, month, day, tzinfo=berlin)
+        rows = [_Bucket(start.timestamp() * 1000 + h * 3_600_000, 1.0) for h in range(hours)]
+        assert daily_actual_kwh(rows, berlin) == {start.date(): hours}
+        assert daily_actual_kwh(rows[:12] + rows[13:], berlin) == {}
+        assert daily_actual_kwh(rows + [rows[1]], berlin) == {}
+        rows[1].kwh = -0.5
+        assert daily_actual_kwh(rows, berlin) == {}
+
+
 def test_recent_skill_perfect_and_off() -> None:
     now = datetime(2026, 6, 10, 12, tzinfo=UTC)
-    prod = [_Bucket(datetime(2026, 6, d, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0) for d in range(5, 9)]
+    prod = _complete_days(range(5, 9))
     assert recent_skill(_predicted(range(5, 9), 10.0), prod, now, UTC) == 1.0
     # Predict double -> 100% relative error -> skill 0.
     assert recent_skill(_predicted(range(5, 9), 20.0), prod, now, UTC) == 0.0
@@ -65,7 +84,7 @@ def test_recent_skill_perfect_and_off() -> None:
 
 def test_recent_skill_none_when_too_few_days() -> None:
     now = datetime(2026, 6, 10, 12, tzinfo=UTC)
-    prod = [_Bucket(datetime(2026, 6, 8, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0)]
+    prod = _complete_days([8])
     assert recent_skill(_predicted([8], 10.0), prod, now, UTC) is None
 
 
@@ -73,7 +92,7 @@ def test_recent_skill_none_without_a_day_ahead_record() -> None:
     # A fresh install, or one whose record was lost: no day was predicted before it happened, so
     # there is nothing to score and the term must be absent rather than assumed good.
     now = datetime(2026, 6, 10, 12, tzinfo=UTC)
-    prod = [_Bucket(datetime(2026, 6, d, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0) for d in range(5, 9)]
+    prod = _complete_days(range(5, 9))
     assert recent_skill({}, prod, now, UTC) is None
 
 
@@ -82,8 +101,8 @@ def test_recent_skill_ignores_days_below_the_minimum_actual_kwh() -> None:
     # however wrong the prediction was for it, or it would dominate the relative error.
     now = datetime(2026, 6, 10, 12, tzinfo=UTC)
     below_floor = SKILL_MIN_DAY_KWH / 2.0
-    prod = [_Bucket(datetime(2026, 6, d, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0) for d in range(5, 8)]
-    prod.append(_Bucket(datetime(2026, 6, 8, 12, tzinfo=UTC).timestamp() * 1000.0, below_floor))
+    prod = _complete_days(range(5, 8))
+    prod.extend(_complete_days([8], below_floor))
     predicted = _predicted(range(5, 8), 10.0)
     # Wildly wrong prediction on the excluded day; if it were counted, skill would collapse.
     predicted[datetime(2026, 6, 8, tzinfo=UTC).date()] = 999.0
@@ -145,7 +164,7 @@ def test_today_predictability_clear_vs_broken() -> None:
 
 def test_compute_reliability_shape_and_range() -> None:
     now = datetime(2026, 6, 10, 12, tzinfo=UTC)
-    prod = [_Bucket(datetime(2026, 6, d, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0) for d in range(1, 9)]
+    prod = _complete_days(range(1, 9))
     predicted = _predicted(range(1, 9), 10.0)
     r = compute_reliability(prod, predicted, _weather_today([10, 12, 11, 10, 13]), now, UTC)
     assert 0.0 <= r.overall <= 100.0
@@ -160,7 +179,7 @@ def test_compute_reliability_today_entry_matches_predict() -> None:
     # recomputing today's predictability a second time; horizon decay at n=0 is 1.0,
     # so the entry must equal the blend built with `predict` exactly.
     now = datetime(2026, 6, 10, 12, tzinfo=UTC)
-    prod = [_Bucket(datetime(2026, 6, d, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0) for d in range(1, 9)]
+    prod = _complete_days(range(1, 9))
     predicted = _predicted(range(1, 9), 10.0)
     weather = _weather_today([10, 12, 11, 10, 13])
     r = compute_reliability(prod, predicted, weather, now, UTC)
@@ -188,7 +207,7 @@ def test_today_is_not_scored_while_it_is_still_running() -> None:
     morning, on every installation."""
     now = datetime(2026, 6, 10, 12, tzinfo=UTC)
     days = list(range(5, 10))
-    prod = [_Bucket(datetime(2026, 6, d, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0) for d in days]
+    prod = _complete_days(days)
     # Today has only started: two of the ten kWh are in, against a prediction of ten.
     prod.append(_Bucket(datetime(2026, 6, 10, 9, tzinfo=UTC).timestamp() * 1000.0, 2.0))
     assert recent_skill(_predicted(days + [10], 10.0), prod, now, UTC) == 1.0
@@ -198,9 +217,9 @@ def test_a_day_older_than_the_window_is_not_scored() -> None:
     """The window is what makes the term recent; widened, a summer month props up a December."""
     now = datetime(2026, 6, 30, 12, tzinfo=UTC)
     recent = list(range(28, 30))
-    prod = [_Bucket(datetime(2026, 6, d, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0) for d in recent]
+    prod = _complete_days(recent)
     # A day well outside the window, predicted wildly wrong. Counted, it would halve the skill.
-    prod.append(_Bucket(datetime(2026, 6, 1, 12, tzinfo=UTC).timestamp() * 1000.0, 10.0))
+    prod.extend(_complete_days([1]))
     predicted = _predicted(recent, 10.0)
     predicted[datetime(2026, 6, 1, tzinfo=UTC).date()] = 30.0
     assert recent_skill(predicted, prod, now, UTC) == 1.0

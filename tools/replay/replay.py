@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from custom_components.helios_forecast import analog  # noqa: E402
 from custom_components.helios_forecast.analog import AnalogSample, build_library, enrich_points  # noqa: E402
+from custom_components.helios_forecast.curtailment import learning_hours  # noqa: E402
 from custom_components.helios_forecast.forecast import (  # noqa: E402
     build_forecast_series,
     hardware_power_limit_w,
@@ -37,6 +38,8 @@ from custom_components.helios_forecast.solar.power import (  # noqa: E402
     PanelOrientation,
     PvLayout,
 )
+from custom_components.helios_forecast.solar.series import sample_series, series_epochs  # noqa: E402
+from custom_components.helios_forecast.solar.snow import snowy_hours  # noqa: E402
 from custom_components.helios_forecast.solar import residual as RS  # noqa: E402
 from custom_components.helios_forecast.solar.residual import (  # noqa: E402
     LEARN_DAYS,
@@ -126,7 +129,7 @@ def _finite(value):
     return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-WEATHER_FIELDS = ("cloud_cover", "ghi", "direct", "diffuse", "temperature", "wind_speed", "snow_depth")
+WEATHER_FIELDS = ("cloud_cover", "ghi", "direct", "diffuse", "temperature", "wind_speed", "snow_depth", "snowfall")
 
 
 def load_weather(data_dir: Path) -> WeatherSeries:
@@ -156,6 +159,7 @@ def load_weather(data_dir: Path) -> WeatherSeries:
         temp=values[4],
         wind=values[5],
         snow=values[6],
+        snowfall=values[7],
     )
 
 
@@ -197,8 +201,7 @@ def usable_weather_hours(weather: WeatherSeries) -> set[int]:
         if not _finite(weather.cloud[i]) or not 0 <= weather.cloud[i] <= 100:
             continue
         ghi = weather.shortwave[i]
-        direct, diffuse = weather.direct[i], weather.diffuse[i]
-        if (_finite(ghi) and ghi >= 0) or (all(_finite(v) and v >= 0 for v in (direct, diffuse))):
+        if _finite(ghi) and ghi >= 0:
             usable.add(int(t.timestamp() * 1000))
     return {t for t in usable if t + 3_600_000 in usable}
 
@@ -206,7 +209,7 @@ def usable_weather_hours(weather: WeatherSeries) -> set[int]:
 # ---- variants of the analog step ------------------------------------------------------------------
 
 
-def predict_variant(library, alt, az, cloud, temp, *, narrow_alt=False, az_weight=None, az_norm=180.0):
+def predict_variant(library, alt, az, clear, temp, *, narrow_alt=False, az_weight=None, az_norm=180.0):
     """analog.predict with switches: altitude distance relative to the altitude itself (a low sun only
     matches a low sun), and a heavier, tighter azimuth term so a September evening at 271 degrees is not
     told by July evenings at 290 that lay behind a different piece of horizon."""
@@ -217,19 +220,19 @@ def predict_variant(library, alt, az, cloud, temp, *, narrow_alt=False, az_weigh
     for s in library:
         dalt = (s.alt - alt) / (max(alt, 10.0) if narrow_alt else 90.0)
         daz = analog._az_diff(s.az, az) / az_norm
-        dcl = (s.cloud - cloud) / 100.0
-        d2 = analog._W_ALT * dalt * dalt + w_az * daz * daz + analog._W_CLOUD * dcl * dcl
+        dcl = (s.clear - clear) / 100.0
+        d2 = analog._W_ALT * dalt * dalt + w_az * daz * daz + analog._W_CLEAR * dcl * dcl
         if temp is not None and s.temp is not None:
             dt = (s.temp - temp) / analog._TEMP_SCALE
             d2 += analog._W_TEMP * dt * dt
         else:
             d2 += analog._TEMP_MISSING_PENALTY
-        scored.append((d2, s.watt))
+        scored.append((d2, s.watt, s.weight))
     scored.sort(key=lambda x: x[0])
     top = scored[: analog._K]
-    weighted = [(v, math.exp(-d2 / (2.0 * analog._BANDWIDTH2))) for d2, v in top]
+    weighted = [(v, weight * math.exp(-d2 / (2.0 * analog._BANDWIDTH2))) for d2, v, weight in top]
     p10, p50, p90 = analog._weighted_percentiles(weighted, (0.10, 0.50, 0.90))
-    n_close = sum(1 for d2, _ in top if d2 <= analog._CLOSE_D2)
+    n_close = sum(1 for d2, _, _ in top if d2 <= analog._CLOSE_D2)
     confidence = min(1.0, n_close / analog._CONFIDENCE_FULL)
     ceiling = p90 * analog._CEILING_MARGIN if n_close >= analog._CEILING_MIN_ANALOGS else None
     return analog.AnalogBand(p10=p10, p50=p50, p90=p90, confidence=confidence, ceiling=ceiling)
@@ -261,13 +264,13 @@ def enrich_variant(
             out.append(replace(p, pv_p10=0.0, pv_p90=0.0))
             continue
         ms = p.t.timestamp() * 1000.0
-        cloud = analog._sample_series(weather.times, weather.cloud, ms, w_epochs)
-        temp = analog._sample_series(weather.times, weather.temp, ms, w_epochs)
+        clear = analog._clearness(weather, w_epochs, config.lat, config.lon, ms - 1_800_000, ms + 1_800_000)
+        temp = sample_series(weather.times, weather.temp, ms, w_epochs)
         band = predict_variant(
             library,
             sun.altitude,
             sun.azimuth,
-            cloud if cloud is not None else 50.0,
+            clear if clear is not None else 50.0,
             temp,
             narrow_alt=narrow_alt,
             az_weight=az_weight,
@@ -409,7 +412,8 @@ def run_replay(weather, buckets, config, first_day, end_day, *, variants=False):
             raise ValueError("replay boundaries must be local midnights")
     measured = measured_map(buckets)
     usable = usable_weather_hours(weather)
-    epochs = analog.series_epochs(weather.times)
+    epochs = series_epochs(weather.times)
+    snowy = snowy_hours(weather, config.layout)
     names = ["physics", "residual", "current"]
     if variants:
         names += [
@@ -431,19 +435,15 @@ def run_replay(weather, buckets, config, first_day, end_day, *, variants=False):
     while day < end_day:
         now = day.replace(hour=6)
         now_ms = now.timestamp() * 1000
-        cutoff = (now - timedelta(days=LEARN_DAYS)).timestamp() * 1000
-        history = [
-            b
+        cutoff = now_ms - LEARN_DAYS * 86_400_000
+        # A later burst may explain preceding meter silence only after the burst is known.
+        eligible = learning_hours(buckets, weather, config.layout.total_kwp, cutoff, now_ms)
+        by_start = {
+            b.start_ms: b
             for b in buckets
-            if b.end_ms <= now_ms
-            and b.start_ms >= cutoff
-            and b.start_ms in measured
-            and b.start_ms in usable
-            and not getattr(b, "curtailed", False)
-            and not implausible_hour(b.kwh, b.start_ms, b.end_ms, config.layout.total_kwp)
-        ]
-        # Count distinct valid hours, so duplicate input cannot manufacture sufficient history.
-        history = list({b.start_ms: b for b in history}.values())
+            if b.start_ms in eligible and b.end_ms - b.start_ms == 3_600_000 and not b.curtailed
+        }
+        history = [by_start[t] for t in sorted(by_start)]
         if len(history) < 240:
             skipped.append(day.date().isoformat())
             day += timedelta(days=1)
@@ -462,6 +462,7 @@ def run_replay(weather, buckets, config, first_day, end_day, *, variants=False):
             temp=weather.temp,
             wind=weather.wind,
             snow=weather.snow,
+            snowy=snowy,
             now_ms=now_ms,
         )
         sky = build_sky_residual_map(inp)
@@ -484,7 +485,8 @@ def run_replay(weather, buckets, config, first_day, end_day, *, variants=False):
             "current": enrich_points(base, library, weather, config.lat, config.lon, now, hardware_max_w),
         }
         if variants:
-            watts = build_library(history, weather, config.lat, config.lon)
+            # Watt variants ignore ratios but must retain the layout-specific snow exclusions.
+            watts = library
             ratios = ratio_library(library)
             az = dict(az_weight=0.7, az_norm=90.0)
             vbase = build_forecast_series(

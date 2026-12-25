@@ -17,9 +17,14 @@ adapters and control policies belong outside this integration.
 - `release/2026.10.0rc2`: correctness/replay delivery from published
   `fork/stable` base `569074a42399a2e5e954b01da8ce34240fa1341e`; follow the
   [RC2 scope and gates](rc2_release_2026-10-20.md).
+- `release/2026.12.0rc1` starts at the published fork RC2 commit
+  `f863cab465ebaa5c29043e47f1b8fcf401466d9d` and integrates the selected
+  [2026.12 model changes](release_2026_12_0rc1.md). Use the same deterministic
+  build and verify commands below with version `2026.12.0rc1`, tag
+  `v2026.12.0rc1`, a new output directory and the reviewed release commit.
 
-Upstream develop was observed at `c5fff9d479605c38b2d72031cbf82b283ef4814d`;
-later upstream changes are excluded. The separate DST/refresh contributions and
+For the October candidates, upstream develop was observed at `c5fff9d479605c38b2d72031cbf82b283ef4814d`;
+later upstream changes were excluded from those candidates. The separate DST/refresh contributions and
 internal cache/provenance/strict-learning PRs stay unchanged. Do not bulk merge
 develop or those PR branches into the release.
 

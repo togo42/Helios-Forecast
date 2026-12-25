@@ -4,6 +4,13 @@
 > integration and the Helios card. The model is ported against this schema;
 > any change from here is a deliberate revision, not a moving target.
 >
+> Revision (2026-12-25) · Fork 2026.12.0rc1 changes the solar calculation,
+> training samples and weather fusion. Entity IDs, service schemas, units,
+> statistics, installation settings and Energy outputs keep their interfaces.
+> See [weather inputs](WEATHER_API.md), [training](TRAINING_API.md) and
+> [provenance](PROVENANCE_API.md). The snow estimate is internal. It adds
+> no sensor or archive key.
+>
 > Revision (2026-06-27): the config model moved from one entry holding several
 > panel arrays to one entry per panel line. Every output surface is unchanged;
 > only the configuration shape (section 5) and its scoping changed. Superseded

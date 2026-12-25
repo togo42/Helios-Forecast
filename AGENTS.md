@@ -14,8 +14,9 @@ An unchanged commit or historical review does not cover a new delivery.
 The user authorized Helios private diffs, selected code/docs and review metadata
 via Agy/Gemini on 2026-10-20. Scope is review only; never include credentials,
 secrets or site configuration. No deployment, publishing or HA permissions follow.
-Use only `Gemini 3.8 Flash (High)` via explicit `agy --model`; no model/provider
-fallback, global model configuration changes or unbounded retry.
+Use only `Gemini 4 Hydrogen (High)` via explicit `agy --model gemini-4-hydrogen-high`.
+This pinned ID is listed as `Gemini Hydrogen (High)` in Agy 1.6.4.
+No model/provider fallback, global model configuration changes or unbounded retry.
 
 1. Define the named scope, frozen complete delivery base and behavior expectations
    before implementation. Inspect status and preserve unrelated changes.

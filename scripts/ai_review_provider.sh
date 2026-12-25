@@ -3,7 +3,8 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/ai_review_transport.sh"
-TARGET_MODEL='Gemini 3.8 Flash (High)'
+# Agy 1.6.4 lists Gemini 4 Hydrogen (High) under this exact model ID.
+TARGET_MODEL='gemini-4-hydrogen-high'
 REVIEWER=gemini
 MODE=helios
 prompt_file="$1/prompt.md"

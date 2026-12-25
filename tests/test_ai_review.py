@@ -12,6 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = """#!/usr/bin/env python3
 import json, os, pathlib, re, sys
+assert sys.argv.count("--model")==1 and sys.argv[sys.argv.index("--model")+1]=="gemini-4-hydrogen-high"
 counter=pathlib.Path(os.environ["FAKE_COUNTER"])
 count=int(counter.read_text())+1 if counter.exists() else 1
 counter.write_text(str(count))
@@ -140,7 +141,7 @@ def test_transport_and_report_fail_closed(review_repo, mode):
     directory = Path(result.stdout.strip())
     receipt = json.loads((directory / "receipt.json").read_text())
     assert (directory / "stderr.txt").exists()
-    assert receipt["snapshot"]["model"] == "Gemini 3.8 Flash (High)"
+    assert receipt["snapshot"]["model"] == "Gemini 4 Hydrogen (High)"
     cli(review_repo, "check", extra=("--receipt", str(directory / "receipt.json")), ok=False)
 
 
@@ -203,3 +204,52 @@ def test_reviewed_target_cannot_rewrite_remote_history(review_repo):
     cli(review_repo, "pre-push", input=f"refs/heads/topic {target} refs/heads/topic {base}\n")
     result = cli(review_repo, "pre-push", input=f"refs/heads/topic {target} refs/heads/topic {previous}\n", ok=False)
     assert "Non-fast-forward" in result.stderr
+
+
+def test_meta_includes_unchanged_review_transport_and_current_policy(review_repo):
+    repo, base, _ = review_repo
+    for name in (".githooks/pre-push", "scripts/install_review_hook.sh", ".github/workflows/test.yml"):
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"initial {name}\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "policy fixture")
+    policy_base = git(repo, "rev-parse", "HEAD")
+    (repo / "docs/change.md").write_text("another change")
+    git(repo, "commit", "-qam", "doc only")
+    target = git(repo, "rev-parse", "HEAD")
+    (repo / ".githooks/pre-push").write_text("later trusted hook\n")
+    git(repo, "commit", "-qam", "trusted hook")
+    result = cli((repo, policy_base, review_repo[2]), "prepare", extra=("--mode", "meta", "--target", target))
+    directory = Path(result.stdout.strip())
+    prompt = (directory / "prompt.md").read_text()
+    files = json.loads((directory / "snapshot.json").read_text())["files"]
+    for name in (
+        ".githooks/pre-push",
+        "scripts/install_review_hook.sh",
+        ".github/workflows/test.yml",
+        "scripts/ai_review.py",
+        "scripts/ai_review.sh",
+        "scripts/ai_review_provider.sh",
+        "scripts/ai_review_transport.sh",
+    ):
+        assert name in files and f"COMPLETE FILE {name} " in prompt
+    assert "initial .githooks/pre-push" in prompt and "later trusted hook" in prompt
+
+
+def test_full_includes_unchanged_replay_loaders_without_data(review_repo):
+    repo, _, env = review_repo
+    replay = repo / "tools/replay"
+    replay.mkdir(parents=True)
+    (replay / "replay.py").write_text("shared_loader = True")
+    (replay / "export.json").write_text("excluded_data_fixture")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "loader fixture")
+    base = git(repo, "rev-parse", "HEAD")
+    (replay / "new.py").write_text("from .replay import shared_loader")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "new caller")
+    result = cli((repo, base, env), "prepare", extra=("--mode", "full"))
+    prompt = (Path(result.stdout.strip()) / "prompt.md").read_text()
+    assert "shared_loader = True" in prompt
+    assert "excluded_data_fixture" not in prompt

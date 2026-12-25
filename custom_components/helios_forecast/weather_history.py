@@ -18,10 +18,10 @@ from .openmeteo import WeatherSeries
 from .provenance import digest
 
 # Increment on incompatible parser/row semantics, independently of HTTP cache TTL.
-HISTORY_SCHEMA = 1
+HISTORY_SCHEMA = 2
 RECENT_PAST_DAYS = 1
 BACKFILL_INTERVAL = timedelta(days=1)
-_FIELDS = ("cloud", "shortwave", "direct", "diffuse", "temp", "wind", "snow", "cloud_spread")
+_FIELDS = ("cloud", "shortwave", "direct", "diffuse", "temp", "wind", "snow", "cloud_spread", "snowfall")
 _MAX_ROWS = 61 * 24  # 60 full UTC days plus the elapsed part of today
 _MAX_RECEIPTS = 2 * _MAX_ROWS
 _MAX_STORE_BYTES = 2_000_000
@@ -34,9 +34,9 @@ def history_identity(lat: float, lon: float) -> str:
             "schema": HISTORY_SCHEMA,
             "coordinates": [f"{lat:.4f}", f"{lon:.4f}"],
             "models": openmeteo.pick_models_for_location(lat, lon),
-            "spread_models": openmeteo.WEATHER_MODELS,
-            "variables": [openmeteo.WEATHER_HOURLY, openmeteo.WEATHER_SPREAD_HOURLY],
-            "parser": "parse_weather/parse_cloud_spread",
+            "light_models": openmeteo.LIGHT_MODELS,
+            "variables": [openmeteo.WEATHER_HOURLY, openmeteo.LIGHT_HOURLY],
+            "parser": "parse_weather/parse_light/with_light",
         }
     )
 
@@ -214,6 +214,7 @@ class WeatherHistory:
             rows, receipts = payload["rows"], payload["receipts"]
             if (
                 not isinstance(rows, list)
+                or not rows
                 or len(rows) > _MAX_ROWS
                 or not isinstance(receipts, dict)
                 or len(receipts) > _MAX_RECEIPTS
@@ -221,12 +222,19 @@ class WeatherHistory:
                 return False
             future = now.astimezone(timezone.utc) + timedelta(minutes=5)
             for key, receipt in receipts.items():
-                if key != digest(receipt) or not re.fullmatch(r"[0-9a-f]{64}", receipt["payload_sha256"]):
+                if (
+                    not isinstance(receipt, dict)
+                    or key != digest(receipt)
+                    or receipt["role"] not in ("regional", "light")
+                    or receipt["issue_time"] is not None
+                    or not re.fullmatch(r"[0-9a-f]{64}", receipt["payload_sha256"])
+                ):
                     return False
                 received = datetime.fromisoformat(receipt["received_at"])
                 if received.tzinfo is None or received > future:
                     return False
             parsed: dict[datetime, _Row] = {}
+            partners: dict[str, str] = {}
             for stamp, values, refs in rows:
                 t = datetime.fromisoformat(stamp)
                 if (
@@ -242,12 +250,19 @@ class WeatherHistory:
                     return False
                 if (
                     not isinstance(refs, list)
-                    or len(refs) > 2
-                    or any(key not in receipts for key in refs)
+                    or len(refs) != 2
+                    or {receipts[key]["role"] for key in refs} != {"regional", "light"}
                     or t in parsed
                 ):
                     return False
+                # Both requests cover the very same hours. A receipt cannot
+                # belong to a different pair part-way through that window.
+                a, b = refs
+                if partners.setdefault(a, b) != b or partners.setdefault(b, a) != a:
+                    return False
                 parsed[t] = _Row(values, tuple(refs))
+            if partners.keys() != receipts.keys():
+                return False
             last = datetime.fromisoformat(payload["last_backfill"]) if payload["last_backfill"] else None
             if last is not None and (last.tzinfo is None or last > future):
                 return False

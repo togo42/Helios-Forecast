@@ -33,7 +33,7 @@ class WeatherTransport:
     async def fetch(
         self,
         session: Any,
-        url: str,
+        url: str | tuple[str, str],
         parser: Any,
         fetch: Callable[[], Coroutine[Any, Any, _T | None]],
         on_reuse: Callable[[_T], _T] | None = None,
@@ -80,7 +80,7 @@ _SHARED = WeatherTransport()
 
 async def coalesced_fetch(
     session: Any,
-    url: str,
+    url: str | tuple[str, str],
     parser: Any,
     fetch: Callable[[], Coroutine[Any, Any, _T | None]],
     *,

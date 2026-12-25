@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple, TypeGuard
 
-from .solar.residual import ProductionBucket
+from .solar.residual import ProductionBucket, without_catch_ups
+
+if TYPE_CHECKING:
+    from .openmeteo import WeatherSeries
 
 # Hourly maximum state of charge (%) at or above which the battery had nowhere to put more.
 FULL_SOC_PCT = 98.0
@@ -28,6 +31,41 @@ FULL_SOC_PCT = 98.0
 CAP_FRACTION = 0.92
 # The curtailment entity has to be on for at least this share of the hour.
 ON_FRACTION = 0.5
+_HOUR_MS = 3_600_000
+
+
+def _finite(value: object) -> TypeGuard[float]:
+    return isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def learning_hours(
+    production: List[ProductionBucket], weather: WeatherSeries, total_kwp: float, start_ms: float, end_ms: float
+) -> set[float]:
+    """Usable UTC starts, before applying the installation's constraint mask.
+
+    Check the meter on its own timeline. Dropping unavailable weather or constraint
+    states first would hide a catch-up and leave false zeroes in both learners.
+    """
+    unique: dict[float, ProductionBucket] = {}
+    conflicts = set()
+    for bucket in production:
+        start = bucket.start_ms
+        if not _finite(start) or not _finite(bucket.end_ms):
+            continue
+        if not (start_ms <= start and bucket.end_ms <= end_ms):
+            continue
+        if start % _HOUR_MS or bucket.end_ms - start != _HOUR_MS:
+            continue
+        if not _finite(bucket.kwh) or bucket.kwh < 0 or unique.setdefault(start, bucket) != bucket:
+            conflicts.add(start)
+    ordered = [b for t, b in sorted(unique.items()) if t not in conflicts]
+    # Interpolation must not extrapolate a short fallback response across 60 days.
+    valid = {
+        t.timestamp() * 1000
+        for t, cloud, ghi in zip(weather.times, weather.cloud, weather.shortwave)
+        if _finite(cloud) and 0 <= cloud <= 100 and _finite(ghi) and ghi >= 0
+    }
+    return {b.start_ms for b in without_catch_ups(ordered, total_kwp) if b.start_ms in valid and b.end_ms in valid}
 
 
 def _on_share(start_ms: float, end_ms: float, intervals: Sequence[Tuple[float, float]]) -> float:

@@ -19,7 +19,7 @@ sys.path.insert(0, str(_REPO_ROOT))
 
 from custom_components.helios_forecast.forecast import build_forecast_series  # noqa: E402
 from custom_components.helios_forecast.openmeteo import WeatherSeries  # noqa: E402
-from custom_components.helios_forecast.solar.irradiance import PanelOrientation, snow_cover_factor  # noqa: E402
+from custom_components.helios_forecast.solar.irradiance import PanelOrientation  # noqa: E402
 from custom_components.helios_forecast.solar.power import (  # noqa: E402
     PvLayout,
     WeatherSample,
@@ -34,6 +34,7 @@ from custom_components.helios_forecast.solar.residual import (  # noqa: E402
     SkyResidualMap,
     ABOVE_PANELS_RATIO,
     capped_model_kwh,
+    without_catch_ups,
     _dt,
     _nearest_cloud_idx,
     build_sky_residual_map,
@@ -98,7 +99,6 @@ def _constant_weather(n: int) -> dict:
         "diffuse": [120.0] * n,
         "temp": [20.0] * n,
         "wind": [2.0] * n,
-        "snow": [0.0] * n,
     }
 
 
@@ -121,7 +121,7 @@ def _model_kwh(bucket: ProductionBucket, inp: SkyResidualInput) -> float:
         moment = _dt(sub_t)
         w_sum += compute_pv_power_weighted(moment, inp.lat, inp.lon, sample, inp.layout)
         w_n += 1
-    return (w_sum / w_n) * k * snow_cover_factor(inp.snow[ci], inp.temp[ci]) / 1000.0
+    return (w_sum / w_n) * k / 1000.0
 
 
 def _input(buckets: list[ProductionBucket], **over) -> SkyResidualInput:
@@ -140,7 +140,7 @@ def _input(buckets: list[ProductionBucket], **over) -> SkyResidualInput:
         diffuse=w["diffuse"],
         temp=w["temp"],
         wind=w["wind"],
-        snow=w["snow"],
+        snow=[0.0] * len(times),
         now_ms=datetime(2026, 6, 23, tzinfo=timezone.utc).timestamp() * 1000.0,
     )
     base.update(over)
@@ -169,11 +169,32 @@ def _low_sun_buckets() -> list[ProductionBucket]:
     """Early and late hours, where the model is small enough that several times it is still an hour
     the panels could physically have delivered. At midday the plausibility guard bites first."""
     buckets = []
-    for day in (20, 21, 22):
+    for day in range(12, 23):
         for hour in (5, 18):
             start = datetime(2026, 6, day, hour, tzinfo=timezone.utc).timestamp() * 1000.0
             buckets.append(ProductionBucket(start_ms=start, end_ms=start + 3_600_000, kwh=0.0))
     return buckets
+
+
+def test_the_silence_before_a_catch_up_is_not_learned_as_darkness() -> None:
+    """A cloud-read meter goes quiet all morning, then books it at once (#71)."""
+    buckets = _midday_buckets()
+    inp0 = _input(buckets)
+    real = [_model_kwh(b, inp0) for b in buckets]
+    metered = real.copy()
+    metered[2:6] = [0.0, 0.0, 0.0, sum(real[2:6]) + 40.0]
+    history = [ProductionBucket(b.start_ms, b.end_ms, kwh) for b, kwh in zip(buckets, metered)]
+
+    kept = without_catch_ups(history, inp0.layout.total_kwp)
+
+    assert [b.kwh for b in kept] == real[:2] + real[6:]
+    spoiled, clean = build_sky_residual_map(_input(history)), build_sky_residual_map(_input(kept))
+    assert spoiled is not None and clean is not None
+    assert spoiled.global_ratio < 0.9
+    assert abs(clean.global_ratio - 1.0) < 1e-9
+    # Ordinary nights and an ordinary morning after them are untouched.
+    quiet = [ProductionBucket(b.start_ms, b.end_ms, kwh) for b, kwh in zip(buckets, [0.0, 0.0, 1.0, 2.0])]
+    assert without_catch_ups(quiet, 5.0) == quiet
 
 
 def test_ratio_clamped_high() -> None:
@@ -207,13 +228,12 @@ def _entry_capped_model_kwh(bucket: ProductionBucket, inp: SkyResidualInput, cap
         temp=inp.temp[ci],
         wind=inp.wind[ci],
     )
-    snow = snow_cover_factor(inp.snow[ci], inp.temp[ci])
     total, n = 0.0, 0
     for s in range(LEARN_SUBSAMPLES):
         sub_t = bucket.start_ms + (s + 0.5) * (bucket.end_ms - bucket.start_ms) / LEARN_SUBSAMPLES
         moment = _dt(sub_t)
         pcts = compute_pv_power_per_array(moment, inp.lat, inp.lon, sample, inp.layout)
-        total += min(cap_w, capped_model_kwh(pcts, inp.layout, k, snow) * 1000.0) / 1000.0
+        total += min(cap_w, capped_model_kwh(pcts, inp.layout, k) * 1000.0) / 1000.0
         n += 1
     return total / n
 
@@ -276,7 +296,7 @@ def _theoretical_model_kwh(bucket: ProductionBucket, inp: SkyResidualInput) -> f
         moment = _dt(sub_t)
         w_sum += compute_pv_power_weighted(moment, inp.lat, inp.lon, sample, inp.layout)
         w_n += 1
-    return (w_sum / w_n) * k * snow_cover_factor(inp.snow[ci], inp.temp[ci]) / 1000.0
+    return (w_sum / w_n) * k / 1000.0
 
 
 def _capped_bucket_model_kwh(bucket: ProductionBucket, inp: SkyResidualInput) -> float:
@@ -292,13 +312,12 @@ def _capped_bucket_model_kwh(bucket: ProductionBucket, inp: SkyResidualInput) ->
         temp=inp.temp[ci],
         wind=inp.wind[ci],
     )
-    snow_factor = snow_cover_factor(inp.snow[ci], inp.temp[ci])
     w_sum_kwh, w_n = 0.0, 0
     for s in range(LEARN_SUBSAMPLES):
         sub_t = bucket.start_ms + (s + 0.5) * (bucket.end_ms - bucket.start_ms) / LEARN_SUBSAMPLES
         moment = _dt(sub_t)
         pcts = compute_pv_power_per_array(moment, inp.lat, inp.lon, sample, inp.layout)
-        w_sum_kwh += capped_model_kwh(pcts, inp.layout, k, snow_factor)
+        w_sum_kwh += capped_model_kwh(pcts, inp.layout, k)
         w_n += 1
     return w_sum_kwh / w_n
 
@@ -400,3 +419,59 @@ def test_curtailed_hours_at_or_above_the_model_still_count() -> None:
     sky = build_sky_residual_map(_input(over))
     assert sky is not None
     assert abs(sky.global_ratio - 1.5) < 0.05
+
+
+def test_residual_interpolates_each_sample_and_skips_panel_snow(monkeypatch) -> None:
+    from custom_components.helios_forecast.solar import residual
+
+    seen = []
+
+    def observe(moment, lat, lon, weather, layout):
+        seen.append((weather.cloud, weather.ghi, weather.direct, weather.diffuse, weather.temp, weather.wind))
+        return [50.0]
+
+    monkeypatch.setattr(residual, "compute_pv_power_per_array", observe)
+    buckets = _midday_buckets()[:3]
+    inputs = _input(
+        buckets,
+        cloud=[10, 30, 50],
+        shortwave=[100, 500, 300],
+        direct=[80, 320, 220],
+        diffuse=[20, 180, 80],
+        temp=[5, 15, 20],
+        wind=[5, 10, 15],
+        snowy=[False, True, True],
+    )
+    build_sky_residual_map(inputs)
+    assert len(seen) == LEARN_SUBSAMPLES
+    for i, sample in enumerate(seen):
+        f = (i + 0.5) / LEARN_SUBSAMPLES
+        assert sample == (10 + 20 * f, 100 + 400 * f, 80 + 240 * f, 20 + 160 * f, 5 + 10 * f, 5 + 5 * f)
+
+
+def test_catch_up_does_not_remove_zeros_across_a_meter_gap() -> None:
+    first, _, third, fourth = _midday_buckets()[:4]
+    spike = ProductionBucket(fourth.start_ms, fourth.end_ms, 90)
+    assert without_catch_ups([first, third, spike], 5) == [first]
+
+
+def test_learning_hours_require_a_closed_meter_interval_and_adjacent_weather() -> None:
+    from custom_components.helios_forecast.curtailment import learning_hours
+
+    buckets = _midday_buckets()[:7]
+    times = [_dt(b.start_ms) for b in buckets] + [_dt(buckets[-1].end_ms)]
+    w = _constant_weather(len(times))
+    w["shortwave"][1] = None  # both neighboring hours lose a required instant
+    w["cloud"][4] = float("nan")
+    weather = WeatherSeries(times=times, snow=[0.0] * len(times), **w)
+    cutoff = buckets[-1].end_ms - 1
+    assert learning_hours(buckets, weather, 5, buckets[0].start_ms, cutoff) == {
+        buckets[2].start_ms,
+        buckets[5].start_ms,
+    }
+    # Conflicting duplicates cannot choose a winner according to the order returned by the recorder.
+    other = ProductionBucket(buckets[2].start_ms, buckets[2].end_ms, 0.5)
+    assert learning_hours([other, *reversed(buckets)], weather, 5, 0, cutoff) == {buckets[5].start_ms}
+    for invalid in (None, float("nan"), True, -0.5, "invalid"):
+        bad = ProductionBucket(buckets[2].start_ms, buckets[2].end_ms, invalid)
+        assert not learning_hours([bad], weather, 5, 0, cutoff)

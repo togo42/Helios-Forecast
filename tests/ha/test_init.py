@@ -95,9 +95,9 @@ async def test_deleting_the_entry_takes_its_archived_series_with_it(hass, monkey
 
     assert set(cleared) == {external_statistic_id(entry.entry_id, key) for key, _u, _n in ARCHIVED_SERIES}
     assert set(removed_stores) == {
-        f"{DOMAIN}.{entry.entry_id}.{name}" for name in ("trend", "day_ahead", "weather_history")
+        f"{DOMAIN}.{entry.entry_id}.{name}" for name in ("trend", "day_ahead", "weather_history", "weather_history_v2")
     }
-    assert len(removed_stores) == 3
+    assert len(removed_stores) == 4
 
 
 async def test_a_settings_key_no_version_reads_is_cleared_from_the_entry(hass, monkeypatch) -> None:

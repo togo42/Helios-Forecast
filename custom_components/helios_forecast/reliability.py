@@ -14,7 +14,7 @@ A signal that cannot be measured contributes nothing rather than being shared ou
 among the others, so the index is a floor: this much could be established.
 
 Pure functions, no Home Assistant, so the blend can be unit-tested on its own.
-The inputs are duck-typed: production buckets expose ``.start_ms`` + ``.kwh``.
+The inputs are duck-typed: production buckets expose ``.start_ms``, ``.end_ms`` and ``.kwh``.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def _clamp01(x: float) -> float:
 
 
 def _finite(v: object) -> bool:
-    return isinstance(v, (int, float)) and math.isfinite(v)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def _local_date(ms: float, tz: tzinfo):
@@ -65,13 +65,29 @@ def _local_date(ms: float, tz: tzinfo):
 
 
 def daily_actual_kwh(production: list, tz: tzinfo) -> Dict[date, float]:
-    """Real production summed to kWh per local calendar day."""
+    """Score only full local days. A weather or constraint gap can remove a real meter hour."""
+    grouped: dict[date, list] = {}
+    for bucket in production:
+        if _finite(getattr(bucket, "start_ms", None)):
+            grouped.setdefault(_local_date(bucket.start_ms, tz), []).append(bucket)
     out: Dict[date, float] = {}
-    for b in production:
-        if not _finite(getattr(b, "kwh", None)):
+    for day, buckets in grouped.items():
+        midnight = datetime.combine(day, datetime.min.time(), tz)
+        first = int(midnight.timestamp() * 1000)
+        stop = int((midnight + timedelta(days=1)).timestamp() * 1000)
+        # Compare absolute instants so the autumn fold has two different hours.
+        ordered = sorted(buckets, key=lambda b: b.start_ms)
+        if [b.start_ms for b in ordered] != list(range(first, stop, 3_600_000)):
             continue
-        day = _local_date(b.start_ms, tz)
-        out[day] = out.get(day, 0.0) + max(0.0, b.kwh)
+        if any(
+            getattr(b, "end_ms", None) != b.start_ms + 3_600_000
+            or b.end_ms > stop
+            or not _finite(getattr(b, "kwh", None))
+            or b.kwh < 0
+            for b in ordered
+        ):
+            continue
+        out[day] = sum(b.kwh for b in ordered)
     return out
 
 

@@ -1,5 +1,6 @@
 """Weather history integration and related RC2 coordinator boundary regressions."""
 
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
@@ -11,6 +12,7 @@ from custom_components.helios_forecast import coordinator as mod
 from custom_components.helios_forecast.checkup import check_consumption_coverage
 from custom_components.helios_forecast.consumption import ConsumptionProfile
 from custom_components.helios_forecast.const import DOMAIN
+from custom_components.helios_forecast.provenance import digest
 from custom_components.helios_forecast.solar.residual import ProductionBucket
 
 from _weather import make_weather_series
@@ -35,7 +37,19 @@ async def test_history_reuses_after_refresh_and_restart_but_cold_outage_fails(ha
     now = dt_util.utcnow()
 
     async def fetch(_session, _lat, _lon, *, past_days, forecast_days):
-        return make_weather_series(now, past_days=past_days, forecast_days=forecast_days)
+        return replace(
+            make_weather_series(now, past_days=past_days, forecast_days=forecast_days),
+            received_at=now,
+            receipts=[
+                {
+                    "role": role,
+                    "received_at": now.isoformat(),
+                    "payload_sha256": digest([role, past_days, forecast_days]),
+                    "issue_time": None,
+                }
+                for role in ("regional", "light")
+            ],
+        )
 
     request = AsyncMock(side_effect=fetch)
     monkeypatch.setattr(mod, "fetch_weather", request)
@@ -48,6 +62,7 @@ async def test_history_reuses_after_refresh_and_restart_but_cold_outage_fails(ha
     assert revived.last_update_success
     assert request.call_args.kwargs["past_days"] == 1
     assert len(revived.weather_series.times) == 68 * 24
+    assert {r["role"] for r in revived.weather_series.receipts} == {"regional", "light"}
     cold = mod.HeliosForecastCoordinator(hass, instance.entry)
     monkeypatch.setattr(mod, "fetch_weather", AsyncMock(return_value=None))
     await cold.async_refresh()

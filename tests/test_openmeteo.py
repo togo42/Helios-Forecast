@@ -1,8 +1,7 @@
 """Tests for the Open-Meteo client.
 
-Pure URL construction + payload parsing, no network. The request mirrors the
-card's: same model selection (pick_models_for_location, median-fused), the three
-cloud layers fused into one weighted cover, and the instant irradiance variables.
+Covers the four-model light and regional weather pair from upstream 1f7c9ca,
+and the fork's bounded retries, caching, cancellation and original receipts.
 Runnable with ``python3 tests/test_openmeteo.py`` or under pytest.
 """
 
@@ -12,6 +11,7 @@ import asyncio
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from copy import deepcopy
 from unittest.mock import AsyncMock, call, patch
 
 
@@ -24,6 +24,7 @@ from custom_components.helios_forecast.openmeteo import (  # noqa: E402
     cloud_effective,
     fetch_weather,
     parse_cloud_spread,
+    parse_light,
     parse_times,
     parse_weather,
     pick_models_for_location,
@@ -60,23 +61,23 @@ def test_pick_models_resolves_overlapping_boxes() -> None:
 
 
 def test_weather_url_uses_picker_and_layers() -> None:
-    # Values request: pick_models_for_location median, cloud layers, instant irradiance (matches the card).
+    # Everything but the light: pick_models_for_location median, cloud layers.
     got = build_weather_url(48.8566, 2.3522, past_days=0, forecast_days=7)
     assert got == (
         f"{_BASE}?latitude=48.8566&longitude=2.3522"
         "&hourly=cloud_cover_low,cloud_cover_mid,cloud_cover_high,"
-        "shortwave_radiation_instant,direct_radiation_instant,diffuse_radiation_instant,"
-        "temperature_2m,wind_speed_10m,snow_depth"
+        "temperature_2m,wind_speed_10m,snow_depth,snowfall"
         "&models=meteofrance_seamless,ecmwf_ifs025"
         "&past_days=0&forecast_days=7&timezone=UTC"
     )
 
 
-def test_weather_url_ensemble_is_cloud_only_over_the_wide_set() -> None:
-    got = build_weather_url(48.8566, 2.3522, past_days=0, forecast_days=7, ensemble=True)
-    assert (
-        "&hourly=cloud_cover&models=ecmwf_ifs025,gfs_seamless,icon_seamless,gem_seamless,meteofrance_seamless"
-    ) in got
+def test_light_query_and_backfill_have_the_same_bounds_as_the_regional_call():
+    light = build_weather_url(48.8566, 2.3522, past_days=60, forecast_days=8, light=True)
+    assert "&hourly=shortwave_radiation_instant,diffuse_radiation_instant,cloud_cover&" in light
+    assert "&models=ecmwf_ifs025,icon_seamless,gem_seamless,ukmo_seamless&" in light
+    assert light.endswith("&past_days=60&forecast_days=8&timezone=UTC")
+    assert build_weather_url(48.8566, 2.3522, past_days=60, forecast_days=8, ensemble=True) == light
 
 
 def test_parse_weather_fuses_models_and_weights_layers() -> None:
@@ -251,6 +252,33 @@ def test_parse_cloud_spread() -> None:
     assert parse_cloud_spread({"hourly": {"time": [], "cloud_cover": []}}) is None
 
 
+def test_the_light_is_the_mean_of_the_models_that_answered() -> None:
+    light = parse_light(
+        {
+            "hourly": {
+                "time": ["2026-06-11T10:00", "2026-06-11T11:00", "2026-06-11T12:00", "2026-06-11T13:00"],
+                "shortwave_radiation_instant_ecmwf_ifs025": [400.0, 500.0, 600.0, None],
+                "shortwave_radiation_instant_icon_seamless": [200.0, 100.0, None, None],
+                "diffuse_radiation_instant_ecmwf_ifs025": [100.0, 100.0, 50.0, None],
+                "diffuse_radiation_instant_icon_seamless": [140.0, None, 80.0, None],
+                "cloud_cover_ecmwf_ifs025": [40.0, 60.0, 10.0, None],
+                "cloud_cover_icon_seamless": [60.0, 60.0, None, None],
+            }
+        }
+    )
+    assert light is not None
+    # At 11 and 12 the second model gives one figure of the two: a total of one sky and the diffuse of another.
+    assert light.shortwave == [300.0, 500.0, 600.0, None]
+    assert light.diffuse == [120.0, 100.0, 50.0, None]
+    # One model alone does not agree with anybody.
+    assert light.cloud_spread == [10.0, 0.0, None, None]
+
+
+def test_no_light_at_all_is_no_answer() -> None:
+    assert parse_light({}) is None
+    assert parse_light({"hourly": {"time": ["2026-06-11T10:00"], "shortwave_radiation_instant": [None]}}) is None
+
+
 def test_parse_times_are_utc() -> None:
     times = parse_times(["2026-06-11T00:00", "2026-06-11T12:00"])
     assert times[0] == datetime(2026, 6, 11, 0, tzinfo=timezone.utc)
@@ -295,9 +323,6 @@ _GOOD_WEATHER = {
     "hourly": {
         "time": ["2026-06-11T10:00", "2026-06-11T11:00"],
         "cloud_cover_low": [50.0, 60.0],
-        "shortwave_radiation_instant": [100.0, 200.0],
-        "direct_radiation_instant": [10.0, 20.0],
-        "diffuse_radiation_instant": [5.0, 6.0],
         "temperature_2m": [15.0, 16.0],
         "wind_speed_10m": [3.0, 4.0],
         "snow_depth": [0.0, 0.0],
@@ -320,92 +345,85 @@ class _FakeResp:
         return self._payload
 
 
-def _is_ensemble_url(url: str) -> bool:
-    return "&hourly=cloud_cover&" in url
+def _is_light_url(url: str) -> bool:
+    return "&hourly=shortwave_radiation_instant," in url
 
 
 class _FakeSession:
-    """Serves two independent scripted response queues, one per request family (values vs.
-    ensemble), routed by URL rather than by call order - fetch_weather now fires both concurrently,
-    so the two families' calls can interleave in either order."""
+    """Serves two independent scripted response queues, one per request, routed by URL rather than by
+    call order: both are fired together, so their calls can interleave in either order."""
 
-    def __init__(self, values_responses, ensemble_responses=()):
-        self._values = list(values_responses)
-        self._ensemble = list(ensemble_responses)
-        self.values_calls = 0
-        self.ensemble_calls = 0
-
-    @property
-    def calls(self):
-        return self.values_calls + self.ensemble_calls
+    def __init__(self, rest_responses, light_responses):
+        self._rest = list(rest_responses)
+        self._light = list(light_responses)
+        self.rest_calls = 0
+        self.light_calls = 0
 
     def get(self, url):
-        if _is_ensemble_url(url):
-            self.ensemble_calls += 1
-            return self._ensemble.pop(0)
-        self.values_calls += 1
-        return self._values.pop(0)
+        if _is_light_url(url):
+            self.light_calls += 1
+            return self._light.pop(0)
+        self.rest_calls += 1
+        return self._rest.pop(0)
 
 
-_ENSEMBLE_SPREAD = {
+_GOOD_LIGHT = {
     "hourly": {
         "time": ["2026-06-11T10:00", "2026-06-11T11:00"],
+        "shortwave_radiation_instant_ecmwf_ifs025": [100.0, 200.0],
+        "shortwave_radiation_instant_icon_seamless": [300.0, 400.0],
+        "diffuse_radiation_instant_ecmwf_ifs025": [50.0, 60.0],
+        "diffuse_radiation_instant_icon_seamless": [70.0, 80.0],
         "cloud_cover_ecmwf_ifs025": [40.0, 60.0],
-        "cloud_cover_gfs_seamless": [60.0, 60.0],
+        "cloud_cover_icon_seamless": [60.0, 60.0],
     }
 }
 
 
+def _refused():
+    return [_FakeResp(500, None), _FakeResp(500, None), _FakeResp(500, None)]
+
+
 @patch.object(om.asyncio, "sleep", new=AsyncMock())
-def test_fetch_weather_values_with_ensemble_spread() -> None:
-    # Values call: empty, non-200, then good (the third try wins). Then the ensemble call overlays
-    # the cross-model cloud spread onto the values.
+def test_fetch_weather_lays_the_light_on_the_rest() -> None:
+    # The rest: empty, non-200, then good. The light answers at once.
     session = _FakeSession(
-        values_responses=[
-            _FakeResp(200, {"hourly": {}}),
-            _FakeResp(429, None),
-            _FakeResp(200, _GOOD_WEATHER),
-        ],
-        ensemble_responses=[_FakeResp(200, _ENSEMBLE_SPREAD)],
+        [_FakeResp(200, {"hourly": {}}), _FakeResp(429, None), _FakeResp(200, _GOOD_WEATHER)],
+        [_FakeResp(200, _GOOD_LIGHT)],
     )
     result = asyncio.run(fetch_weather(session, 1.0, 2.0))
     assert result is not None
     assert result.cloud == [50.0, 60.0]  # weighted cover, low-only here
-    assert result.cloud_spread == [10.0, 0.0]  # stdev([40,60])=10 then stdev([60,60])=0, overlaid from the ensemble
-    assert session.calls == 4  # 3 values tries + 1 ensemble
+    assert result.shortwave == [200.0, 300.0]
+    assert result.diffuse == [60.0, 70.0]
+    assert result.direct == [140.0, 230.0]  # what is left of the total
+    assert result.cloud_spread == [10.0, 0.0]
+    assert (session.rest_calls, session.light_calls) == (3, 1)
 
 
 @patch.object(om.asyncio, "sleep", new=AsyncMock())
-def test_fetch_weather_ensemble_failure_leaves_the_spread_unanswered() -> None:
-    # Values succeed on the first try; the ensemble call fails every retry. The series still returns
-    # rather than failing the refresh (best effort), with no spread rather than a spread of zero:
-    # zero is what every model agreeing exactly looks like, and the reliability index reads it so.
-    session = _FakeSession(
-        values_responses=[_FakeResp(200, _GOOD_WEATHER)],
-        ensemble_responses=[_FakeResp(500, None), _FakeResp(500, None), _FakeResp(500, None)],
-    )
-    result = asyncio.run(fetch_weather(session, 1.0, 2.0))
-    assert result is not None
-    assert result.cloud == [50.0, 60.0]
-    assert result.cloud_spread == [None, None]  # no ensemble spread available this refresh
-    assert session.calls == 4  # 1 values + 3 ensemble tries
+def test_fetch_weather_is_none_when_either_half_is_missing() -> None:
+    """The caller then stands in with the weather it holds. A forecast without its light would be the clear
+    sky dimmed by a cloud cover, published as if nothing had happened."""
+    for rest, light in (
+        (_refused(), [_FakeResp(200, _GOOD_LIGHT)]),
+        ([_FakeResp(200, _GOOD_WEATHER)], _refused()),
+        (_refused(), _refused()),
+    ):
+        session = _FakeSession(rest, light)
+        assert asyncio.run(fetch_weather(session, 1.0, 2.0)) is None
+        assert max(session.rest_calls, session.light_calls) == 3  # _RETRY_ATTEMPTS
 
 
-@patch.object(om.asyncio, "sleep", new=AsyncMock())
-def test_fetch_weather_none_after_exhausting_retries() -> None:
-    # Values fail every retry. The two calls now run concurrently (see the dedicated concurrency
-    # test below), so the ensemble call is also attempted here even though its result is discarded.
-    session = _FakeSession(
-        values_responses=[_FakeResp(500, None), _FakeResp(500, None), _FakeResp(500, None)],
-        ensemble_responses=[_FakeResp(500, None), _FakeResp(500, None), _FakeResp(500, None)],
-    )
-    result = asyncio.run(fetch_weather(session, 1.0, 2.0))
-    assert result is None
-    assert session.values_calls == 3  # values call capped at _RETRY_ATTEMPTS
-    assert session.ensemble_calls == 3
+def test_hours_the_light_does_not_reach_have_none() -> None:
+    weather, light = parse_weather(_GOOD_WEATHER), om.parse_light(_GOOD_LIGHT)
+    assert weather is not None and light is not None
+    late = om.Light(light.times[1:], light.shortwave[1:], light.diffuse[1:], light.cloud_spread[1:])
+    joined = om.with_light(weather, late)
+    assert (joined.shortwave, joined.direct, joined.cloud_spread) == ([None, 300.0], [None, 230.0], [None, 0.0])
 
 
-def test_fetch_weather_runs_values_and_ensemble_concurrently() -> None:
+def test_fetch_weather_sends_its_two_requests_together() -> None:
     # Both requests hit independent endpoints. Each response only unblocks once both requests have
     # started, so this deadlocks (and the wait_for below times out) if fetch_weather awaited them
     # one after another instead of concurrently.
@@ -441,7 +459,7 @@ def test_fetch_weather_runs_values_and_ensemble_concurrently() -> None:
             self._gate = gate
 
         def get(self, url):
-            payload = _ENSEMBLE_SPREAD if _is_ensemble_url(url) else _GOOD_WEATHER
+            payload = _GOOD_LIGHT if _is_light_url(url) else _GOOD_WEATHER
             return _GatedResp(self._gate, payload)
 
     result = asyncio.run(fetch_weather(_GatedSession(_Gate()), 1.0, 2.0))
@@ -477,22 +495,14 @@ def test_success_does_not_wait_and_cancellation_is_not_retried() -> None:
             except asyncio.CancelledError:
                 assert isinstance(response, asyncio.CancelledError)
             else:
-                assert result == response
+                assert result is not None and result[0] == response
         assert fetch.await_count == 1
         sleeps.assert_not_awaited()
 
 
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            print(f"ok  {name}")
-    print("all openmeteo tests passed")
-
-
 def test_weather_cache_preserves_original_receipt():
     async def run():
-        session = _FakeSession([_FakeResp(200, _GOOD_WEATHER)], [_FakeResp(200, _ENSEMBLE_SPREAD)])
+        session = _FakeSession([_FakeResp(200, _GOOD_WEATHER)], [_FakeResp(200, _GOOD_LIGHT)])
         first = await fetch_weather(session, 1.0, 2.0)
         second = await fetch_weather(session, 1.0, 2.0)
         assert first is not None and second is not None
@@ -505,3 +515,120 @@ def test_weather_cache_preserves_original_receipt():
         assert first is not second
 
     asyncio.run(run())
+
+
+def test_only_same_model_valid_pairs_count_and_diffuse_is_clamped_per_model():
+    h = deepcopy(_GOOD_LIGHT["hourly"])
+    h.update(
+        {
+            "shortwave_radiation_instant_gem_seamless": [20, True],
+            "diffuse_radiation_instant_gem_seamless": [40, 20],
+            "shortwave_radiation_instant_ukmo_seamless": [60, 30],
+            "diffuse_radiation_instant_ukmo_seamless": [10, None],
+            "shortwave_radiation_instant_other": [900, 900],
+            "diffuse_radiation_instant_other": [300, 300],
+            "shortwave_radiation_instant": [600, 600],
+            "diffuse_radiation_instant": [200, 200],
+            "cloud_cover_high_ecmwf_ifs025": [100, 40],
+        }
+    )
+    light = parse_light({"hourly": h})
+    assert light is not None
+    assert light.shortwave == [120, 300]
+    assert light.diffuse == [37.5, 70]
+    assert light.cloud_spread == [10, 0]
+
+
+def test_snowfall_is_a_regional_median_and_missing_is_preserved():
+    h = deepcopy(_GOOD_WEATHER["hourly"])
+    h.update(
+        {"snowfall_ecmwf_ifs025": [1, None], "snowfall_dwd_icon_seamless": [2, None], "cloud_cover_low": [0, None]}
+    )
+    w = parse_weather({"hourly": h})
+    assert w is not None
+    assert w.snowfall == [1.5, None]
+    assert w.snow == [0, 0]
+    assert w.cloud == [0, None]
+
+
+@patch.object(om.asyncio, "sleep", new=AsyncMock())
+def test_failed_pair_never_supplies_a_half_to_the_next_request():
+    async def run():
+        revised = deepcopy(_GOOD_WEATHER)
+        revised["hourly"]["temperature_2m"][0] = 9
+        session = _FakeSession(
+            [_FakeResp(200, _GOOD_WEATHER), _FakeResp(200, revised)],
+            [*_refused(), _FakeResp(200, _GOOD_LIGHT)],
+        )
+        assert await fetch_weather(session, 1, 2) is None
+        result = await fetch_weather(session, 1, 2)
+        assert result is not None and result.temp[0] == 9
+        assert (session.rest_calls, session.light_calls) == (2, 4)
+
+    asyncio.run(run())
+
+
+def test_retry_across_midnight_cannot_bind_two_different_timelines():
+    light = deepcopy(_GOOD_LIGHT)
+    light["hourly"]["time"] = ["2026-06-11T11:00", "2026-06-11T12:00"]
+    session = _FakeSession([_FakeResp(200, _GOOD_WEATHER)], [_FakeResp(200, light)])
+    assert asyncio.run(fetch_weather(session, 1, 2)) is None
+
+
+def test_pair_concurrency_provenance_and_independent_copies():
+    from custom_components.helios_forecast.provenance import digest
+
+    async def run():
+        session = _FakeSession([_FakeResp(200, _GOOD_WEATHER)], [_FakeResp(200, _GOOD_LIGHT)])
+        first, second = await asyncio.gather(fetch_weather(session, 1, 2), fetch_weather(session, 1, 2))
+        assert first is not None and second is not None
+        assert (session.rest_calls, session.light_calls) == (1, 1)
+        assert {first.retrieval, second.retrieval} == {"network", "cache"}
+        assert first.received_at == min(datetime.fromisoformat(r["received_at"]) for r in first.receipts)
+        assert [(r["role"], r["payload_sha256"]) for r in first.receipts] == [
+            ("regional", digest(_GOOD_WEATHER)),
+            ("light", digest(_GOOD_LIGHT)),
+        ]
+        first.receipts.clear()
+        first.snowfall[0] = 42
+        assert len(second.receipts) == 2 and second.snowfall[0] is None
+
+    asyncio.run(run())
+
+
+def test_http_cache_cannot_promote_an_old_prediction_to_a_settled_hour():
+    async def run():
+        session = _FakeSession([_FakeResp(200, _GOOD_WEATHER)] * 2, [_FakeResp(200, _GOOD_LIGHT)] * 2)
+        with patch.object(om, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [
+                datetime(2026, 6, 11, 10, 59, tzinfo=timezone.utc),
+                datetime(2026, 6, 11, 11, 0, tzinfo=timezone.utc),
+            ]
+            for _ in range(2):
+                result = await fetch_weather(session, 1, 2)
+                assert result is not None and result.retrieval == "network"
+        assert (session.rest_calls, session.light_calls) == (2, 2)
+
+    asyncio.run(run())
+
+
+@patch.object(om.asyncio, "sleep", new=AsyncMock())
+def test_invalid_utc_grids_are_rejected_before_receipt_or_cache():
+    duplicate = deepcopy(_GOOD_LIGHT)
+    duplicate["hourly"]["time"] = ["2026-06-11T10:00"] * 2
+    reversed_grid = deepcopy(_GOOD_LIGHT)
+    reversed_grid["hourly"]["time"].reverse()
+    session = _FakeSession(
+        [_FakeResp(200, _GOOD_WEATHER)],
+        [_FakeResp(200, body) for body in (duplicate, reversed_grid, dict(_GOOD_LIGHT, utc_offset_seconds=3600))],
+    )
+    assert asyncio.run(fetch_weather(session, 1, 2)) is None
+    assert (session.rest_calls, session.light_calls) == (1, 3)
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print(f"ok  {name}")
+    print("all openmeteo tests passed")
