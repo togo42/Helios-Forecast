@@ -352,6 +352,9 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
         analog_library = await self.hass.async_add_executor_job(
             build_library, self._production_buckets, weather, lat, lon, layout, cap
         )
+        # These immutable points are the actual inputs to analog enrichment.
+        # Keep them local to this refresh until its provenance has been built.
+        stage_points = points
         final_cap = hardware_power_limit_w(layout, cap)
         points = await self.hass.async_add_executor_job(
             enrich_points, points, analog_library, weather, lat, lon, now, final_cap
@@ -421,6 +424,7 @@ class HeliosForecastCoordinator(DataUpdateCoordinator[ForecastData]):
                 history_read=self._production_history_read,
                 stale=reused_after_failure,
                 quality=self._learning_quality,
+                stage_points=stage_points,
             )
         )
         return ForecastData(

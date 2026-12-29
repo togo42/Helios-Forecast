@@ -59,3 +59,27 @@ def test_canonical_key_order_and_missing_receipt():
     result = build_provenance(**args)
     assert result["weather"]["received_at"] is None
     assert result["weather"]["http_receipts"] == []
+
+
+def test_power_stages_distinguish_repeated_hour_and_missing_irradiance():
+    from zoneinfo import ZoneInfo
+
+    from custom_components.helios_forecast.forecast import ForecastPoint
+
+    wall = datetime(2026, 10, 25, 2, tzinfo=ZoneInfo("Europe/Berlin"))
+    points = [
+        ForecastPoint(t=wall, pv_raw_w=0, pv_w=0, ghi=0),
+        ForecastPoint(t=wall.replace(fold=1), pv_raw_w=120.346, pv_w=101.232, ghi=None),
+        ForecastPoint(t=wall.replace(hour=3), pv_raw_w=124, pv_w=102, ghi=float("nan")),
+    ]
+    rows = build_provenance(**_inputs(), stage_points=points)["power_stages"]
+    assert rows[0] == {"datetime": "2026-10-25T02:00:00+02:00", "physics_w": 0, "residual_w": 0, "ghi_w_m2": 0}
+    assert rows[1] == {
+        "datetime": "2026-10-25T02:00:00+01:00",
+        "physics_w": 120.35,
+        "residual_w": 101.23,
+        "ghi_w_m2": None,
+    }
+    assert rows[2]["ghi_w_m2"] is None
+    json.dumps(rows, allow_nan=False)
+    assert "power_stages" not in build_provenance(**_inputs())

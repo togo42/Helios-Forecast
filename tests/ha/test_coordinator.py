@@ -927,3 +927,39 @@ async def test_history_join_preserves_diagnostics_and_shares_cutoff_with_learnin
     assert learning["input_sha256"] == digest(expected)
     assert learning["input_count"] == 3
     assert learning["quality_counts"]["unknown"] == len(raw)
+
+
+async def test_provenance_retains_actual_pre_analog_points(hass, monkeypatch) -> None:
+    from custom_components.helios_forecast.services import async_register_services
+
+    entry = _entry(hass)
+    coordinator = HeliosForecastCoordinator(hass, entry)
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    async_register_services(hass)
+    fetch = AsyncMock(return_value=make_weather_series(dt_util.utcnow()))
+    monkeypatch.setattr(coordinator_mod, "fetch_weather", fetch)
+    build = coordinator_mod.build_forecast_series
+
+    def before(*args, **kwargs):
+        return [replace(p, pv_raw_w=500.123, pv_w=400.199, ghi=321.5) for p in build(*args, **kwargs)]
+
+    def after(points, *args):
+        return [replace(p, pv_w=300.456) for p in points]
+
+    monkeypatch.setattr(coordinator_mod, "build_forecast_series", before)
+    monkeypatch.setattr(coordinator_mod, "enrich_points", after)
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    standard = await hass.services.async_call(DOMAIN, "get_forecast", {}, blocking=True, return_response=True)
+    opt = await hass.services.async_call(
+        DOMAIN, "get_forecast", {"include_provenance": True}, blocking=True, return_response=True
+    )
+    assert standard == {"forecast": opt["forecast"]}
+    rows = opt["provenance"]["power_stages"]
+    assert rows
+    for stage, final in zip(rows, standard["forecast"], strict=True):
+        assert stage == {"datetime": final["datetime"], "physics_w": 500.12, "residual_w": 400.2, "ghi_w_m2": 321.5}
+        assert final["watts"] == 300.46
+    rows[0]["physics_w"] = 0
+    assert coordinator.data.provenance["power_stages"][0]["physics_w"] == 500.12
+    fetch.assert_awaited_once()

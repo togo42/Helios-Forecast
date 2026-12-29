@@ -26,3 +26,23 @@ JSON-safe output, and completion not earlier than its inputs. No forecast schema
 Energy provider, archive ownership or production-control change.
 
 Only newly introduced UI strings are translated across the existing locale set; existing translations are unchanged.
+
+## Intermediate power from 2026.12.0rc2
+
+With `include_provenance: true`, `provenance.power_stages` contains one
+row per forecast point. Match its offset-aware `datetime` to the same
+instant in `forecast`. The two intermediate values are rounded to 0.01 W.
+
+- `physics_w` includes panel snow and hardware limits.
+- `residual_w` includes the sky-dependent correction before analog learning.
+- `ghi_w_m2` is the model's interpolated horizontal irradiance in W/m².
+  A missing value stays null.
+- `forecast[].watts` remains the final estimate, including analog refinement
+  when applicable. Equal values do not prove that the learners ran.
+
+All three powers use one refresh and share its weather and learning inputs.
+Earlier versions lack this optional field. Discard elapsed and partially
+observed intervals when scoring, using the later of computation and actual
+receipt as the earliest eligible start. Require matching timestamps, full
+coverage, consistent units and a valid observation for every compared slot.
+Do not score stale data as fresh or mix unknown values with zero production.

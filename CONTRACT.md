@@ -494,7 +494,9 @@ cancellations are not cached. See WEATHER_API.md. Existing output shapes remain.
 
 Optional provenance (unreleased): `helios_forecast.get_forecast` accepts
 `include_provenance: true` to include reproducibility metadata. Default response
-and all point values remain unchanged. See PROVENANCE_API.md.
+and all point values remain unchanged. From 2026.12.0rc2, the optional
+provenance also includes timestamped physics and residual estimates with
+the forecast irradiance. See PROVENANCE_API.md.
 
 
 Strict learning quality (unreleased, opt-in): installation settings expose

@@ -53,13 +53,27 @@ def implementation() -> dict:
     return {"version": manifest["version"], "implementation_sha256": digest(files), "source_files": files}
 
 
-def build_provenance(*, weather, config, buckets, requested_start, requested_end, history_read, stale, quality=None):
+def build_provenance(
+    *, weather, config, buckets, requested_start, requested_end, history_read, stale, quality=None, stage_points=None
+):
     """Bind the inputs actually used. Called in the executor after computation."""
     values = asdict(weather)
     values.pop("received_at", None)
     receipts = values.pop("receipts", [])
     values.pop("retrieval", None)
+    stages = {}
+    if stage_points is not None:
+        stages["power_stages"] = [
+            {
+                "datetime": point.t.isoformat(),
+                "physics_w": round(point.pv_raw_w, 2),
+                "residual_w": round(point.pv_w, 2),
+                "ghi_w_m2": point.ghi if point.ghi is not None and math.isfinite(point.ghi) else None,
+            }
+            for point in stage_points
+        ]
     return {
+        **stages,
         "schema_version": SCHEMA_VERSION,
         "computed_at": datetime.now(timezone.utc).isoformat(),
         "point_estimate": "corrected_model_point",

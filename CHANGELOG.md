@@ -5,6 +5,12 @@ date-based versioning scheme (`YEAR.MONTH.PATCH`).
 
 ---
 
+## 2026.12.0rc2 — togo42 fork candidate
+
+- Add physical power, residual-corrected power and irradiance to the optional
+  provenance response for [paired forecast evaluation](PROVENANCE_API.md).
+  The default service response and production calculation stay unchanged.
+
 ## 2026.12.0rc1 — togo42 fork candidate
 
 - Adapt [ReikanYsora's 2026.12.0 model](https://github.com/ReikanYsora/Helios-Forecast/tree/1f7c9ca0e3ca74e215e12a352dedf7c8a4b32d5b)

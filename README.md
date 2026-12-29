@@ -1,12 +1,12 @@
-> **togo42 fork · 2026.12.0rc1**
+> **togo42 fork · 2026.12.0rc2**
 > This candidate integrates the solar model, learning and four-model irradiance
 > from [Helios Forecast](https://github.com/ReikanYsora/Helios-Forecast/tree/1f7c9ca0e3ca74e215e12a352dedf7c8a4b32d5b).
 > It retains the fork's hardware limits, optional strict learning, shared weather
-> history and opt-in provenance. The first update requests fresh weather history
-> for the new model. Existing settings and identifiers remain in place.
+> history and opt-in provenance. The optional response includes power before
+> and after the residual correction. Existing settings and identifiers remain in place.
 > Install the fixed prerelease from this fork via HACS. Only one integration
 > may own the `helios_forecast` domain. Leave the mirror branch uninstalled.
-> [Release notes and verification](docs/release_2026_12_0rc1.md) ·
+> [Release notes and verification](docs/release_2026_12_0rc2.md) ·
 > [Build, contribution, migration and rollback](docs/fork_workflow.md).
 >
 > The upstream README and attribution below are retained as upstream documentation;
